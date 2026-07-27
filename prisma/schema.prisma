@@ -1,0 +1,150 @@
+// Schema Prisma do Persona — packages/db (ver CLAUDE.md, seção 3)
+// Fonte de verdade do banco de dados. Migrações rodam contra o Supabase
+// (Postgres + extensão pgvector) usando DIRECT_URL (conexão direta, porta 5432);
+// a aplicação em runtime usa DATABASE_URL (via pgbouncer, porta 6543).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Extensões (pgvector inclusive) já vêm habilitadas pelo próprio projeto
+// Supabase (Tarefa 1, Fase 2) — não são declaradas aqui de propósito.
+// Declará-las via "extensions = [...]" exigiria a preview feature
+// postgresqlExtensions, que faz o Prisma tentar gerenciar TODAS as extensões
+// do banco (inclusive as padrão do Supabase: pgcrypto, uuid-ossp,
+// pg_stat_statements, supabase_vault) e trata a diferença como "drift",
+// pedindo reset do schema "public" — destrutivo e desnecessário aqui.
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// Tipo de registro diário: texto digitado ou áudio (transcrito futuramente).
+enum LogType {
+  TEXTO
+  AUDIO
+}
+
+// Plano de assinatura (D-012, seção 9 do CLAUDE.md). FREE trava em
+// 1 artefato/mês; PRO, PREMIUM e BUSINESS são ilimitados nesta fase —
+// relatório semanal (Pro) e análise de mercado (Premium) ainda não existem.
+// A regra de limite vive em apps/web/lib/plans.ts, não aqui.
+enum Plan {
+  FREE
+  PRO
+  PREMIUM
+  BUSINESS
+}
+
+// Tipo de artefato gerado por IA. Hoje só STAR (tela 12) — enum deixa
+// espaço para pitch/carta/portfólio (seção 1) sem migração de schema.
+enum ArtifactType {
+  STAR
+}
+
+// Todo artefato nasce RASCUNHO e só pode ser exportado após revisão humana
+// obrigatória (seção 11 do CLAUDE.md) — nunca pular direto para EXPORTADO.
+enum ArtifactStatus {
+  RASCUNHO
+  REVISADO
+  EXPORTADO
+}
+
+// Usuário do Persona. authUserId referencia auth.users.id do Supabase Auth
+// (schema gerenciado pelo Supabase, fora do controle do Prisma) — é a chave
+// usada pelas políticas de RLS via auth.uid() = "authUserId".
+model User {
+  id               String   @id @default(cuid())
+  authUserId       String   @unique
+  name             String
+  fullName         String
+  email            String   @unique
+  plan             Plan     @default(FREE)
+  reminderTime     String   @default("19:00")
+  reminderEnabled  Boolean  @default(true)
+  termsAcceptedAt  DateTime?
+  marketingOptIn   Boolean  @default(false)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  dailyLogs      DailyLog[]
+  scoreSnapshots NarrativeScoreSnapshot[]
+  artifacts      Artifact[]
+
+  @@map("users")
+}
+
+// Registro diário (Daily Log, tela 7). O campo embedding NÃO é usado nesta
+// fase (D-022, revoga D-021) — a conta Groq real não tem nenhum modelo de
+// embedding disponível, e a dimensão de Consistência virou cálculo
+// determinístico de regularidade (ver apps/web/lib/narrative-score/
+// consistencia.ts). A coluna fica reservada para uma v2 futura; não foi
+// removida pra não gerar uma migração sem necessidade agora.
+model DailyLog {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      LogType  @default(TEXTO)
+  title     String?
+  body      String
+  mediaUrl  String?
+  embedding Unsupported("vector(768)")?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  artifactSources ArtifactSourceLog[]
+
+  @@index([userId, createdAt])
+  @@map("daily_logs")
+}
+
+// Snapshot do Narrative Score num ponto no tempo (histórico, tela 10).
+// credibilidade fica nullable até a v2 do algoritmo (seção 8, tela 9) —
+// null representa "em construção", não zero.
+model NarrativeScoreSnapshot {
+  id            String   @id @default(cuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  consistencia  Float
+  coerencia     Float
+  credibilidade Float?
+  total         Float
+  deltaSemanal  Float?
+  createdAt     DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@map("narrative_score_snapshots")
+}
+
+// Artefato gerado por IA (STAR response e futuros). status controla o gate
+// de revisão humana obrigatória antes de exportar (seção 11 do CLAUDE.md).
+model Artifact {
+  id         String         @id @default(cuid())
+  userId     String
+  user       User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type       ArtifactType   @default(STAR)
+  status     ArtifactStatus @default(RASCUNHO)
+  prompt     String
+  content    Json
+  reviewedAt DateTime?
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  sourceLogs ArtifactSourceLog[]
+
+  @@index([userId, createdAt])
+  @@map("artifacts")
+}
+
+// Tabela de junção explícita: quais logs foram usados como contexto na
+// geração de um artefato (rastreabilidade — de onde veio cada resposta).
+model ArtifactSourceLog {
+  artifactId String
+  artifact   Artifact @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  dailyLogId String
+  dailyLog   DailyLog @relation(fields: [dailyLogId], references: [id], onDelete: Cascade)
+
+  @@id([artifactId, dailyLogId])
+  @@map("artifact_source_logs")
+}

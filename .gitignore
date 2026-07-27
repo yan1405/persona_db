@@ -1,0 +1,5 @@
+# Nunca commitar segredos (CLAUDE.md, seção 11) — o .env daqui é cópia do
+# apps/web/.env.local usada pelo Prisma CLI (migrate/generate).
+.env
+.env.*
+node_modules/
